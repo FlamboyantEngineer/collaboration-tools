@@ -209,4 +209,40 @@ describe('changes refused for their merge', () => {
     expect(list(second).toArray()).toEqual(['beside', 'b', 'c']);
     expect(second.getState()).toMatchObject({ refusedChanges: 1, hasUnconfirmedChanges: false });
   });
+
+  it('COLLAB-CLIENT-3.5 keeps the room’s value of a map attribute whose refused change set it', async () => {
+    // A guard that refuses `b` as a conflict: the room keeps `a` whatever arrives after.
+    const { first, second, server } = await twoWriters({
+      openGuard: (shadow) => ({
+        check: () => (shadow.get('map').getAttr('key') === 'b' ? 'conflict' : true),
+      }),
+    });
+    const map = (provider: RoomProvider) => provider.doc.get('map');
+    map(first).setAttr('key', 'a');
+    await settle();
+    second.disconnect();
+    // Set over `a` and beside it, as a writer who had `a` or one who set it at once would.
+    map(second).setAttr('key', 'b');
+    map(second).setAttr('other', 'kept');
+    second.connect();
+    await settle();
+
+    const handle = await server.openRoom('notes');
+    const room = readHandle(handle).get('map');
+    expect([room.getAttr('key'), room.getAttr('other')]).toEqual(['a', undefined]);
+    handle.release();
+    expect(second.getState()).toMatchObject({
+      status: 'connected',
+      refusal: null,
+      refusedChanges: 1,
+      hasUnconfirmedChanges: false,
+    });
+    expect(map(second).getAttr('key')).toBe('a');
+    expect(map(first).getAttr('key')).toBe('a');
+
+    // The writer keeps writing the same attribute on the reloaded document.
+    map(second).setAttr('key', 'c');
+    await settle();
+    expect(map(first).getAttr('key')).toBe('c');
+  });
 });
