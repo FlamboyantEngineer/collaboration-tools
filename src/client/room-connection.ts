@@ -1,5 +1,5 @@
 import { removeAwarenessStates } from '@y/protocols/awareness';
-import { decodeContentIds, Doc } from '@y/y';
+import { decodeContentIds, Doc, type IdSet, mergeIdSets } from '@y/y';
 import type { RoomTimer } from '../protocol/clock.js';
 import { encodeSyncStep1, encodeSyncUpdate } from '../protocol/frames.js';
 import type { AuthMessage, RefusedMessage, StorageMessage } from '../protocol/messages.js';
@@ -18,6 +18,11 @@ export interface RoomReload<Document = Doc> {
   reason: string;
   doc: Document;
   previous: Document;
+  /**
+   * The insertions of every change of `previous` the room refused, by their ids in it: content the
+   * room never holds, so a host can tell the writer what they lost or give it back.
+   */
+  refused: IdSet;
 }
 
 /** Everything a provider's connection reads and changes, shared by its handlers. */
@@ -25,7 +30,7 @@ export interface RoomConnection extends SocketConfig {
   /** The document the room syncs with; a reload replaces it. */
   doc: Doc;
   /** The document a reload replaces, until the room's content reached its replacement. */
-  reload: { reason: string; previous: Doc } | null;
+  reload: { reason: string; previous: Doc; refused: IdSet } | null;
   readonly reloadListeners: Set<(reload: RoomReload) => void>;
   /** Stops listening to each document whose local changes the provider sends. */
   readonly watching: Map<Doc, () => void>;
@@ -89,10 +94,10 @@ function notifyReload(connection: RoomConnection, reload: RoomReload) {
 }
 
 /** Replaces the document with a new one that syncs the room's content from scratch. */
-function startReload(connection: RoomConnection, reason: string) {
+function startReload(connection: RoomConnection, reason: string, refused: IdSet) {
   const previous = connection.doc;
   const doc = new Doc({ gc: previous.gc });
-  connection.reload = { reason, previous };
+  connection.reload = { reason, previous, refused };
   connection.doc = doc;
   watchDoc(connection, doc);
   connection.session?.send(encodeSyncStep1(doc));
@@ -108,6 +113,7 @@ function finishReload(connection: RoomConnection) {
     reason: reload.reason,
     doc: connection.doc,
     previous: reload.previous,
+    refused: reload.refused,
   });
 }
 
@@ -136,7 +142,11 @@ function handleRefused(connection: RoomConnection, message: RefusedMessage) {
       session?.send(encodeSyncUpdate(update));
     markUnconfirmed(connection);
   }
-  if (refused.doc === connection.doc && !connection.reload) startReload(connection, message.reason);
+  const { reload } = connection;
+  if (reload?.previous === refused.doc)
+    reload.refused = mergeIdSets([reload.refused, refused.ids.inserts]);
+  else if (refused.doc === connection.doc && !reload)
+    startReload(connection, message.reason, refused.ids.inserts);
 }
 
 /** Asks the server to say once it has stored every local change made so far. */
