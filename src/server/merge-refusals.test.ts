@@ -1,4 +1,4 @@
-import { Doc, Type } from '@y/y';
+import { Doc, type IdSet, Item, iterateStructsByIdSet, Type } from '@y/y';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createManualClock, type ManualClock } from '../../test/manual-clock.js';
 import { connectToServer, readHandle, settle } from '../../test/server-sockets.js';
@@ -75,6 +75,17 @@ function serve(rules: RoomWriteRules = LIST_RULES) {
 }
 
 const list = (provider: RoomProvider) => provider.doc.get('list');
+
+/** The content a document holds at the ids of `ids`. */
+function contentOf(doc: Doc, ids: IdSet): unknown[] {
+  const content: unknown[] = [];
+  doc.transact((transaction) =>
+    iterateStructsByIdSet(transaction, ids, (struct) => {
+      if (struct instanceof Item) content.push(...struct.content.getContent());
+    }),
+  );
+  return content;
+}
 
 /** Two writers in a room whose list holds a, b and c. */
 async function twoWriters(rules?: RoomWriteRules) {
@@ -184,6 +195,29 @@ describe('changes refused for their merge', () => {
     expect(list(second).toArray()).toEqual(['b', 'c', 'x', 'y']);
     expect(list(first).toArray()).toEqual(['b', 'c', 'x', 'y']);
     expect(second.getState()).toMatchObject({ refusedChanges: 1, hasUnconfirmedChanges: false });
+  });
+
+  it('COLLAB-CLIENT-3.5 tells a reload which insertions of the writer’s document the room refused', async () => {
+    const { first, second, clock } = await twoWriters();
+    const reloads: RoomReload[] = [];
+    second.onReload((reload) => reloads.push(reload));
+    second.disconnect();
+    list(first).delete(0, 1);
+    // The refused change inserts x and deletes b and c; the later change inserts y beside it.
+    second.doc.transact(() => {
+      list(second).insert(3, ['x']);
+      list(second).delete(1, 2);
+    });
+    clock.advance(600);
+    list(second).insert(0, ['y']);
+    second.connect();
+    await settle();
+
+    expect(reloads).toHaveLength(1);
+    const [reload] = reloads;
+    if (!reload) throw new Error('No reload');
+    expect(contentOf(reload.previous, reload.refused)).toEqual(['x']);
+    expect(list(second).toArray()).toEqual(['y', 'b', 'c']);
   });
 
   it('COLLAB-CLIENT-3.5 keeps the later changes beside a refused change and drops those inside it', async () => {
